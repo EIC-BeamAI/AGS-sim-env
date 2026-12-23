@@ -32,6 +32,7 @@ _SET_CURRENTS = getattr(_AGS, "set_currents!")
 _ZERO_CURRENTS = getattr(_AGS, "zero_currents!")
 _SET_TUNES = getattr(_AGS, "set_tunes!")
 _MEASURE = _AGS.measure
+_MEASURE_MULTITURN = _AGS.measure_multiturn
 _SYM = {k: jl.Symbol(k) for k in ("S", "Dx", "Dy")}
 
 # =====================================================================
@@ -71,6 +72,13 @@ DEFAULT_MISALIGN_SIGMA = float(os.environ.get("AGS_SIGMA_TASK", "3.4e-3"))
 
 #: BPM electrical noise (RMS) on S, Dx, Dy; zero keeps the env deterministic.
 DEFAULT_BPM_NOISE = (0.0, 0.0, 0.0)
+
+#: Default number of consecutive revolutions AGSMultiTurnEnv.step() tracks
+#: ONE injected bunch through, with the step's 96 corrector currents held
+#: FIXED for all of them (Approach 1: Fixed-Current Multi-Turn Optimization).
+#: Override with env var AGS_N_TURNS or the n_turns=/step(..., n_turns=)
+#: constructor/call kwargs.
+DEFAULT_N_TURNS = int(os.environ.get("AGS_N_TURNS", "5"))
 
 
 class AGSEnv(gym.Env):
@@ -251,9 +259,8 @@ class AGSEnv(gym.Env):
         state, reward = self._run()
         return state, {"reward": float(reward)}
 
-    def step(self, action):
-        """
-        Apply corrector currents and measure once (single-step task).
+    def _apply_action(self, action):
+        """Validate, clip/scale, split into (dhc, dvc), and push to Julia.
 
         Args:
             action: 96-dim, block layout: n_dhc sorted dhc then n_dvc sorted
@@ -261,8 +268,9 @@ class AGSEnv(gym.Env):
                 scaled by ACTION_BOUND here. norm_action=False: amperes,
                 clipped to +-ACTION_BOUND.
 
-        Returns:
-            state, reward, terminated=True, truncated=False, {}
+        Shared by AGSEnv.step() and AGSMultiTurnEnv.step() -- the currents
+        this sets are then held FIXED for however many ring passes the
+        caller measures (one for AGSEnv, n_turns for AGSMultiTurnEnv).
         """
         action = np.asarray(action, dtype=np.float64)
         if action.shape != (self.action_size,):
@@ -278,6 +286,20 @@ class AGSEnv(gym.Env):
         self._dvc = action[self.n_dhc :].copy()
         _SET_CURRENTS(self._dhc_names, self._dhc, self._dvc_names, self._dvc)
 
+    def step(self, action):
+        """
+        Apply corrector currents and measure once (single-step task).
+
+        Args:
+            action: 96-dim, block layout: n_dhc sorted dhc then n_dvc sorted
+                dvc. norm_action: units [-1, 1] (clipped defensively),
+                scaled by ACTION_BOUND here. norm_action=False: amperes,
+                clipped to +-ACTION_BOUND.
+
+        Returns:
+            state, reward, terminated=True, truncated=False, {}
+        """
+        self._apply_action(action)
         state, reward = self._run()
         return state, float(reward), True, False, {}
 
@@ -290,3 +312,134 @@ class AGSEnv(gym.Env):
     def close(self):
         """Clean up environment resources."""
         pass
+
+
+class AGSMultiTurnEnv(AGSEnv):
+    """
+    Approach 1: Fixed-Current Multi-Turn Optimization.
+
+    Same 96-dim action / 315-dim state contract and lattice/reward-reference
+    setup as AGSEnv (see its docstring), but step() evaluates an action by
+    tracking ONE injected particle distribution through `n_turns` CONSECUTIVE
+    AGS revolutions with that action's 96 corrector currents held FIXED for
+    every one of them (found once, not re-optimized turn to turn). Surviving
+    particles' coordinates and alive/lost state carry over turn to turn --
+    the Julia kernel (`measure_observables_multiturn!` / `_ring_pass!` in
+    src/tracking.jl) samples the bunch ONCE and reuses it across turns,
+    never resampling or resetting it, so a particle lost on turn k stays
+    lost (and inert) for turns k+1..n_turns.
+
+    This stays a single-step Gymnasium episode (terminated=True after one
+    step, same as AGSEnv) -- "one step" now means "one n_turns-revolution
+    rollout of one fixed action" rather than "one revolution", which is
+    exactly Approach 1's "find ONE optimal set of currents and keep it fixed
+    across revolutions" framing; existing single-step SOCT agents/launchers
+    work unchanged against this env.
+
+    info (from step()) carries the full per-turn record:
+      - info["turn_survival"]: ndarray (n_turns,) -- fraction of the
+        ORIGINAL injected macroparticle count still alive after each
+        revolution (ring-wide, measured after the last ring element each
+        pass; monotonically non-increasing since losses are permanent).
+      - info["multiturn_objective"]: float, mean(turn_survival) in [0, 1] --
+        the overall multi-turn beam-survival objective: the area under the
+        turn-by-turn survival curve. Full survival every turn scores 1.0; a
+        beam that fully dies after turn k scores ~k/n_turns (every later
+        turn contributes 0, since loss is permanent).
+      - info["turn_reward"]: ndarray (n_turns,) -- AGSEnv's single-pass
+        `_reward()` (100*mean(S/s_full) + shape term) evaluated turn by
+        turn, for comparison against single-turn AGSEnv runs.
+      - info["bpm_S"], info["bpm_Dx"], info["bpm_Dy"]: ndarray
+        (n_turns, n_bpm) -- per-turn BPM observables, columns in
+        self.bpm_names order (same order as the state vector's BPM block).
+      - info["n_turns"]: the n_turns actually used for this call.
+
+    The scalar `reward` returned (for RL/SOCT compatibility) is
+    `100 * multiturn_objective` -- the same [0, 100]-ish scale as AGSEnv's
+    `_reward()`, but now a multi-turn quantity: it only approaches 100 if
+    the beam survives EVERY one of the n_turns revolutions, not just one.
+    """
+
+    def __init__(self, n_turns: int = DEFAULT_N_TURNS, **kwargs):
+        """
+        Args:
+            n_turns: number of consecutive AGS revolutions to track the one
+                injected bunch through per step(), with that step's
+                corrector currents held fixed throughout (10/20/50/... per
+                the study's Approach 1). Overridable per call via
+                step(action, n_turns=...). Override the default via env var
+                AGS_N_TURNS.
+            **kwargs: forwarded to AGSEnv.__init__ (h_tune, v_tune,
+                misalign_sigma, bpm_noise, norm_action, lattice_seed, ...).
+        """
+        if int(n_turns) < 1:
+            raise ValueError(f"n_turns must be >= 1, got {n_turns}")
+        self.n_turns = int(n_turns)
+        super().__init__(**kwargs)
+
+    def _measure_multiturn(self, n_turns):
+        """Call Julia's measure_multiturn and unpack into BPM-ordered arrays.
+
+        Returns (S, Dx, Dy) each shaped (n_turns, n_bpm), survival (n_turns,),
+        and objective (float) -- mirrors AGSEnv._measure()'s per-BPM
+        marshalling, just with an extra leading turn axis.
+        """
+        dS, dX, dY = self.bpm_noise
+        result = _MEASURE_MULTITURN(n_turns, dS=dS, dX=dX, dY=dY)
+        bpm_turns = result.bpm_turns
+
+        S = np.empty((n_turns, self.n_bpm), dtype=np.float64)
+        Dx = np.empty((n_turns, self.n_bpm), dtype=np.float64)
+        Dy = np.empty((n_turns, self.n_bpm), dtype=np.float64)
+        for i, name in enumerate(self.bpm_names):
+            bpm = bpm_turns[name]
+            S[:, i] = np.asarray(bpm[_SYM["S"]], dtype=np.float64)
+            Dx[:, i] = np.asarray(bpm[_SYM["Dx"]], dtype=np.float64)
+            Dy[:, i] = np.asarray(bpm[_SYM["Dy"]], dtype=np.float64)
+
+        survival = np.asarray(result.survival, dtype=np.float64)
+        objective = float(result.objective)
+        return S, Dx, Dy, survival, objective
+
+    def step(self, action, n_turns=None):
+        """
+        Apply the 96 corrector currents ONCE and hold them FIXED while
+        tracking a single injected bunch through `n_turns` revolutions
+        (Approach 1: Fixed-Current Multi-Turn Optimization).
+
+        Args:
+            action: 96-dim, same layout/bounds/normalization as
+                AGSEnv.step()'s action.
+            n_turns: override self.n_turns for this call only.
+
+        Returns:
+            state: 315-dim vector built from the FINAL turn's (S, Dx, Dy)
+                plus the applied currents (same contract as AGSEnv.step()).
+            reward: 100 * multiturn_objective (see class docstring).
+            terminated=True, truncated=False.
+            info: dict -- see class docstring (turn_survival, turn_reward,
+                bpm_S, bpm_Dx, bpm_Dy, multiturn_objective, n_turns).
+        """
+        n_turns = self.n_turns if n_turns is None else int(n_turns)
+        if n_turns < 1:
+            raise ValueError(f"n_turns must be >= 1, got {n_turns}")
+
+        self._apply_action(action)
+        S, Dx, Dy, survival, objective = self._measure_multiturn(n_turns)
+
+        turn_reward = np.array(
+            [self._reward(S[t], Dx[t], Dy[t]) for t in range(n_turns)]
+        )
+        state = self._state(S[-1], Dx[-1], Dy[-1])
+        reward = 100.0 * objective
+
+        info = {
+            "turn_survival": survival,
+            "turn_reward": turn_reward,
+            "bpm_S": S,
+            "bpm_Dx": Dx,
+            "bpm_Dy": Dy,
+            "multiturn_objective": objective,
+            "n_turns": n_turns,
+        }
+        return state, float(reward), True, False, info
