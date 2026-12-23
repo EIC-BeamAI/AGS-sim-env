@@ -95,7 +95,20 @@ Electrical noise defaults to zero for deterministic RL; pass dS/dX/dY to enable.
 measure(; dS = 0.0, dX = 0.0, dY = 0.0) =
     measure_observables!(beam, ags, pue; dS = dS, dX = dX, dY = dY)
 
+"""
+    measure_multiturn(n_turns; dS=0.0, dX=0.0, dY=0.0)
+
+Fixed-current multi-turn survival measurement ("Approach 1"): one injected
+particle distribution tracked through `n_turns` consecutive revolutions of
+the ring, with the corrector currents held fixed at whatever `set_currents!`
+last set (zero after `zero_currents!`). Returns the `NamedTuple` from
+tracking.jl's `measure_observables_multiturn!` (`bpm_turns`, `survival`,
+`objective`); PythonCall marshals it to Python as a dict-like mapping.
+"""
+measure_multiturn(n_turns::Integer; dS = 0.0, dX = 0.0, dY = 0.0) =
+    measure_observables_multiturn!(beam, ags, pue, n_turns; dS = dS, dX = dX, dY = dY)
+
 export redraw_misalignments!, set_currents!, zero_currents!, set_tunes!,
-       dhc_names, dvc_names, bpm_names, measure
+       dhc_names, dvc_names, bpm_names, measure, measure_multiturn
 
 end # module
