@@ -44,14 +44,24 @@ def configure_julia():
 
 
 def register_env(soct_envs):
-    """Register AGS-Injection-v1 in SOCT's env registry (idempotent).
+    """Register AGS-Injection-v2 (and its multi-turn variant) in SOCT's env
+    registry (idempotent).
 
     entry_point resolves via sys.path — callers must have inserted this
     directory first so `ags_env` is importable as a top-level module.
     """
-    if "AGS-Injection-v1" not in soct_envs.list_registered_modules():
+    if "AGS-Injection-v2" not in soct_envs.list_registered_modules():
         soct_envs.register(
-            id="AGS-Injection-v1",
+            id="AGS-Injection-v2",
             entry_point="ags_env:AGSEnv",
+            kwargs={"max_episode_steps": 1},
+        )
+    # Multi-turn ("multipass") variant -- see ags_gymnasium_registration.py
+    # for the full rationale; registered here too so SOCT drivers can reach
+    # it via --env AGS-Injection-MultiTurn-v2.
+    if "AGS-Injection-MultiTurn-v2" not in soct_envs.list_registered_modules():
+        soct_envs.register(
+            id="AGS-Injection-MultiTurn-v2",
+            entry_point="ags_env:AGSMultiTurnEnv",
             kwargs={"max_episode_steps": 1},
         )

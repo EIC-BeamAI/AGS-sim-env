@@ -1,10 +1,10 @@
-# AGS `AGS-Injection-v1` + SOCT — Quickstart
+# AGS `AGS-Injection-v2` + SOCT — Quickstart
 
 Get from clone to a trained-policy run in a few commands. Setup, run, configuration, and results
 only — the reward/state/action design and the physics results live elsewhere.
 
 **What you're running:** a TD3 agent (SOCT `KerasTD3-v0`) tuning 96 dipole-corrector currents in a
-Julia beam-tracking simulation of the AGS injection ring (env `AGS-Injection-v1`, a
+Julia beam-tracking simulation of the AGS injection ring (env `AGS-Injection-v2`, a
 single-step optimizer) to maximize beam survival across all 73 BPMs.
 
 ## 1. Layout
@@ -144,7 +144,7 @@ ags-install-soct                # adds the guarded `import helpers.ags_gymnasium
 
 It inserts `import helpers.ags_gymnasium_registration` (inside `try/except ModuleNotFoundError`) at the
 top of `jlab_opt_control/__init__.py` and above `import tensorflow` in the driver
-script. The driver resolves `AGS-Injection-v1` like a built-in then — the `gym`
+script. The driver resolves `AGS-Injection-v2` like a built-in then — the `gym`
 branch of `create_and_configure_env`. Undo: `git checkout` those two files.
 
 ### 2.5 Verify
@@ -161,10 +161,10 @@ Then the real smoke run:
 ```bash
 cd SciOptControlToolkit                # any cwd works; logdirs/paths are self-located
 python -m jlab_opt_control.drivers.run_continuous \
-    --env AGS-Injection-v1 --nepisodes 2 --logdir /tmp/ags_smoke
+    --env AGS-Injection-v2 --nepisodes 2 --logdir /tmp/ags_smoke
 ```
 
-Look for `Created gym environment: AGS-Injection-v1`, `Size of State Space -> 315`,
+Look for `Created gym environment: AGS-Injection-v2`, `Size of State Space -> 315`,
 `Size of Action Space -> 96`. The default machine (mm σ = 3.4e-3, lattice seed
 20261022) is a **hard-but-learnable lattice**: zero-action reward **≈ 40**
 on this seed (~55 median over fresh draws), good play reaches 95–100. Expect the
@@ -201,7 +201,7 @@ mean success; the `custom` marker only appears on an unpatched checkout.
 cd SciOptControlToolkit                  # git hash + relative logdirs are CWD-based
 conda activate jlab_opt_control
 python -m jlab_opt_control.drivers.run_continuous \
-    --env AGS-Injection-v1 --agent KerasTD3-v0 --nepisodes 10000 \
+    --env AGS-Injection-v2 --agent KerasTD3-v0 --nepisodes 10000 \
     --inference_interval 50 --nepisode_avg 20 \
     --logdir results/ags_td3
 ```
@@ -221,7 +221,7 @@ Those numbers do NOT apply to the main-magnet model — re-baseline from §5 ins
 
 | flag | default | note |
 |---|---|---|
-| `--env` | `Pendulum-v1` (SOCT default) | pass `--env AGS-Injection-v1`; other SOCT/gym envs still reachable |
+| `--env` | `Pendulum-v1` (SOCT default) | pass `--env AGS-Injection-v2`; other SOCT/gym envs still reachable |
 | `--agent` | `KerasTD3-v0` | |
 | `--nepisodes` | `100` | episodes; each episode is **one env step** (single-step task) |
 | `--nsteps` | `-1` | leave at −1; multi-step TimeLimit is meaningless here |
@@ -276,6 +276,40 @@ There is **no env cfg file**. Knobs (all Python-side, `ags_env.py`):
   ~0 above every live state). At the default 3.4e-3 lattice the S-greedy
   ceiling is ~99 and trained TD3 reaches 99.3–99.8 (median of last 4
   checkpoints, lattice 20261022 — study doc §9).
+
+### 4.1 Multi-turn ("multipass") variant: `AGSMultiTurnEnv`
+
+`ags_env.py` also defines `AGSMultiTurnEnv` (subclass of `AGSEnv`, Approach 1:
+Fixed-Current Multi-Turn Optimization): same 96-dim action / 315-dim state
+contract, but `step()` tracks ONE injected bunch through `n_turns` consecutive
+AGS revolutions with that step's 96 corrector currents held fixed throughout
+(default `n_turns=50`, override via env var `AGS_N_TURNS` or the
+`n_turns=`/`step(..., n_turns=)` constructor/call kwargs), rather than a
+single ring pass. `reward` is `100 * multiturn_objective` (mean per-turn
+survival, [0, 100]-ish); `info` additionally carries `turn_survival`,
+`turn_reward`, `bpm_S`/`bpm_Dx`/`bpm_Dy`, `multiturn_objective`, `n_turns` —
+see the class docstring in `ags_env.py` for the full contract.
+
+**Registered as `AGS-Injection-MultiTurn-v2`**: both `helpers/ags_gymnasium_registration.py`
+(Gymnasium) and `helpers/soct_integration.py::register_env()` (SOCT) register
+`AGSMultiTurnEnv` under `AGS-Injection-MultiTurn-v2`, separate from `AGSEnv`'s
+`AGS-Injection-v2`:
+
+```bash
+python -m jlab_opt_control.drivers.run_continuous \
+    --env AGS-Injection-MultiTurn-v2 --nepisodes 2 --logdir /tmp/ags_smoke
+```
+
+```python
+import helpers.ags_gymnasium_registration
+import gymnasium as gym
+env = gym.make("AGS-Injection-MultiTurn-v2", n_turns=50)
+```
+
+The GA driver (`GA/ga_ags_updated_env_fixed_seeds.py`) exposes this via
+`--multiturn` (plus `--n_turns`, default 50) — omit `--multiturn` for the
+original single-pass `AGS-Injection-v2` behavior. Not yet covered by
+`helpers/test_env.py` (that suite only exercises `AGSEnv`/`AGS-Injection-v2`).
 
 ## 5. Reviewing the results
 

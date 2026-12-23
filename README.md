@@ -29,7 +29,7 @@ pip install -e /path/to/AGS-sim-env   # MUST be editable: the Julia project
 ```
 
 Then, to use it from SciOptControlToolkit like a built-in
-(`python -m jlab_opt_control.drivers.run_continuous --env AGS-Injection-v1`), run:
+(`python -m jlab_opt_control.drivers.run_continuous --env AGS-Injection-v2`), run:
 
 ```bash
 ags-install-soct        # idempotent; optional arg: path to the SOCT checkout
@@ -52,7 +52,7 @@ edit nor an import.
 import helpers.ags_gymnasium_registration  # registers the env + starts Julia; before TF!
 import gymnasium as gym
 
-env = gym.make("AGS-Injection-v1")  # TimeLimit(1) wrapper, block-layout actions
+env = gym.make("AGS-Injection-v2")  # TimeLimit(1) wrapper, block-layout actions
 
 state, info = env.reset()
 print(f"State shape: {state.shape}")  # (315,)
@@ -88,6 +88,42 @@ env = AGSEnv(
 ```
 
 `env.bpm_names` / `env.control_names` give the sorted names (73 / 96).
+
+### Multi-turn ("multipass") variant: `AGSMultiTurnEnv`
+
+`AGSMultiTurnEnv` (also in `ags_env.py`, subclasses `AGSEnv`) implements
+Approach 1 (Fixed-Current Multi-Turn Optimization): the same 96-dim action /
+315-dim state contract, but `step()` tracks ONE injected bunch through
+`n_turns` consecutive AGS revolutions with that step's corrector currents
+held fixed for all of them, instead of a single ring pass. It is registered
+under its own Gymnasium id, `AGS-Injection-MultiTurn-v2` (and in SOCT's env
+registry via `register_env()`), separate from `AGSEnv`'s `AGS-Injection-v2`:
+
+```python
+import helpers.ags_gymnasium_registration  # registers both ids + starts Julia
+import gymnasium as gym
+
+env = gym.make("AGS-Injection-MultiTurn-v2", n_turns=50)
+state, info = env.reset()
+action = env.action_space.sample()
+next_state, reward, terminated, truncated, info = env.step(action)
+
+print(info["multiturn_objective"])  # mean turn survival in [0, 1]
+print(info["turn_survival"])        # ndarray (n_turns,)
+```
+
+Or construct it directly from the repo, bypassing `gym.make`:
+
+```python
+from ags_env import AGSMultiTurnEnv
+
+env = AGSMultiTurnEnv(n_turns=50)  # or override per call: env.step(action, n_turns=...)
+```
+
+`reward` is `100 * multiturn_objective` (same ~[0, 100] scale as `AGSEnv`,
+but only approaching 100 if the beam survives every one of the `n_turns`
+revolutions). See the class docstring in `ags_env.py` for the full `info`
+dict contract (`turn_reward`, `bpm_S`/`bpm_Dx`/`bpm_Dy`, `n_turns`).
 
 ### Environment Specification
 

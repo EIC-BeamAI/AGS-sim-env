@@ -139,6 +139,28 @@ def test_lattice_seed():
     print(f"✓ Lattice seeding reproducible (seed 999 -> {r1:.2f}, seed 12345 -> {r3:.2f})")
 
 
+def test_multiturn_registration():
+    """AGS-Injection-MultiTurn-v2 registers AGSMultiTurnEnv and is runnable via gym.make."""
+    import helpers.ags_gymnasium_registration  # registers AGS-Injection-v2 + -MultiTurn-v2
+    from ags_env import AGSMultiTurnEnv
+
+    assert "AGS-Injection-MultiTurn-v2" in gym.envs.registry, \
+        "AGS-Injection-MultiTurn-v2 not found in the gymnasium registry"
+    env = gym.make("AGS-Injection-MultiTurn-v2", n_turns=3, norm_action=False)
+    assert isinstance(env.unwrapped, AGSMultiTurnEnv), \
+        f"expected AGSMultiTurnEnv, got {type(env.unwrapped)}"
+    state, _ = env.reset()
+    assert state.shape == (315,), f"expected state shape (315,), got {state.shape}"
+    action = np.zeros(env.action_space.shape[0])
+    _, reward, done, truncated, info = env.step(action)
+    assert done is True, "expected done=True for single-step optimization"
+    assert info["n_turns"] == 3, f"expected n_turns=3, got {info['n_turns']}"
+    assert info["turn_survival"].shape == (3,), \
+        f"expected turn_survival shape (3,), got {info['turn_survival'].shape}"
+    n_bpm = env.unwrapped.n_bpm
+    assert info["bpm_S"].shape == (3, n_bpm), \
+        f"expected bpm_S shape (3, {n_bpm}), got {info['bpm_S'].shape}"
+    print(f"✓ AGS-Injection-MultiTurn-v2 registered and runnable (reward={reward:.2f})")
 
 
 def main():
@@ -182,6 +204,10 @@ def main():
 
     print("9. Testing gymnasium space consistency...")
     test_with_gym_spaces()
+    print()
+
+    print("10. Testing AGS-Injection-MultiTurn-v2 registration...")
+    test_multiturn_registration()
     print()
 
     print("=" * 60)
